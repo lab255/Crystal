@@ -47,6 +47,12 @@
     },
     "macOS": {
       "entitlements": "entitlements.plist"
+    },
+    "windows": {
+      "signCommand": {
+        "cmd": "node",
+        "args": ["../../../scripts/win-sign.mjs", "%1"]
+      }
     }
   },
   "plugins": {

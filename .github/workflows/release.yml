@@ -17,8 +17,10 @@ name: Release
 # node binary and injects the server blob, so it can only ever emit the host
 # OS/arch. macOS Intel was dropped deliberately (no macos x64 leg); Apple
 # Silicon builds on macos-14, Windows x64 on windows-latest, each native.
-# Windows ships the NSIS installer unsigned (no Authenticode cert yet) — the
-# updater still verifies the minisign .sig, which is what latest.json carries.
+# Windows binaries and the NSIS installer are Authenticode-signed via Azure
+# Trusted Signing (scripts/win-sign.mjs, wired as bundle.windows.signCommand);
+# the updater additionally verifies the minisign .sig, which is what
+# latest.json carries.
 
 on:
   push:
@@ -78,6 +80,12 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
         run: |
           fail=0
           if [ -z "$SIGNING_KEY" ]; then
@@ -88,6 +96,20 @@ jobs:
             echo "::error::Apple notarization secrets are incomplete (need APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID in the 'publish' environment). To ship un-notarized during bring-up, remove this Apple check. See docs/releasing.md." >&2
             fail=1
           fi
+          # Windows Authenticode via Azure Trusted Signing. The signer script
+          # (scripts/win-sign.mjs) deliberately degrades to an unsigned build
+          # when these are absent so local builds work — which is exactly why a
+          # release must assert them here: this product must never silently
+          # ship unsigned. Secrets AZURE_TENANT_ID/CLIENT_ID/CLIENT_SECRET and
+          # vars AZURE_SIGNING_ENDPOINT/ACCOUNT/PROFILE live in the 'publish'
+          # environment.
+          for name in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
+            val="${!name}"
+            if [ -z "${val//[[:space:]]/}" ]; then
+              echo "::error::$name is unset in the 'publish' environment — the Windows build would silently ship UNSIGNED. See docs/releasing.md." >&2
+              fail=1
+            fi
+          done
           [ "$fail" -eq 0 ] && echo "Signing prerequisites present — release may proceed."
           exit "$fail"
 
@@ -218,6 +240,72 @@ jobs:
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
           echo "Imported signing identity: $identity"
 
+      # ── Windows Authenticode signing (Azure Trusted Signing) ──
+      # This job runs under `environment: publish`, so the Azure values MUST be
+      # present — the signer script (scripts/win-sign.mjs, wired as
+      # bundle.windows.signCommand) degrades to an unsigned build when they are
+      # absent, which is right for local builds and exactly wrong for a
+      # release. Fail fast here, before any build minutes are spent.
+      - name: Preflight — Azure Trusted Signing configuration
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          fail=0
+          for name in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
+            val="${!name}"
+            if [ -z "${val//[[:space:]]/}" ]; then
+              echo "::error::$name is absent in the 'publish' environment — refusing to build an unsigned Windows release." >&2
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo "Azure Trusted Signing configuration present — Windows binaries and installer will be signed."
+          exit "$fail"
+
+      - name: Install Azure Trusted Signing CLI
+        if: runner.os == 'Windows'
+        shell: bash
+        # NOTE: upstream deprecated in favor of artifact-signing-cli (rename);
+        # the pinned 0.9.0 flags are verified against scripts/win-sign.mjs.
+        run: cargo install --locked trusted-signing-cli --version 0.9.0
+
+      - name: Resolve signtool.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found"
+            exit 1
+          }
+          "SIGNTOOL_PATH=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # trusted-signing-cli invokes signtool with Microsoft's Trusted Signing
+      # dlib; seed the exact NuGet package version it expects, pinned by
+      # SHA-256 so a tampered or re-published package fails loudly.
+      - name: Seed pinned Azure Trusted Signing dlib
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP "Microsoft.Trusted.Signing.Client.1.0.95.zip"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/1.0.95" -OutFile $package
+          # SHA-256 independently computed from the NuGet package on 2026-08-22.
+          $expectedSha256 = "3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 $package).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Write-Error "Trusted Signing dlib SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+            exit 1
+          }
+          $destination = Join-Path $env:USERPROFILE ".trusted-signing-cli\lib"
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          Expand-Archive -LiteralPath $package -DestinationPath $destination -Force
+
       # tauri build runs its beforeBuildCommand (web + Node-SEA sidecar) then
       # bundles. --target pins the output path (target/<triple>/release/bundle)
       # and arch-suffixes the dmg; on each runner target == host, so the sidecar
@@ -242,7 +330,64 @@ jobs:
           # in tauri.conf.json make this a hard requirement (build errors if unset).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Windows Authenticode via Azure Trusted Signing. Read by the
+          # signCommand wrapper (scripts/win-sign.mjs), which fails the build
+          # if Azure rejects any binary or installer. Inert on macOS (no
+          # windows.signCommand runs there).
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_CONFIG_DIR: ${{ runner.temp }}\azure-signing
         run: pnpm --filter @crystal/desktop exec tauri build --target ${{ matrix.target }}
+
+      - name: Remove Azure signing credentials
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item -LiteralPath "${{ runner.temp }}\azure-signing" -Recurse -Force -ErrorAction SilentlyContinue
+
+      # Backstop: signtool-verify EVERY Windows artifact — the main Crystal.exe
+      # and crystal-server sidecar in the release dir, any MSI, and the NSIS
+      # installer. Runs unconditionally on the Windows leg (no env gate), so a
+      # regression that skips the signCommand still fails the release here.
+      - name: Guard — Windows artifacts are Authenticode-signed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $signtoolPath = $env:SIGNTOOL_PATH
+          if (-not $signtoolPath) {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+            if (-not $signtool) {
+              Write-Error "signtool.exe not found"
+              exit 1
+            }
+            $signtoolPath = $signtool.FullName
+          }
+
+          $release = "apps/desktop/src-tauri/target/${{ matrix.target }}/release"
+          $bundle = "$release/bundle"
+          $exes = @(Get-ChildItem $release -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+          $msiInstallers = @(Get-ChildItem "$bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
+          $nsisInstallers = @(Get-ChildItem "$bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+          if ($nsisInstallers.Count -lt 1) {
+            Write-Error "No NSIS installer under $bundle/nsis — nothing to ship."
+            exit 1
+          }
+          if ($exes.Count -lt 1) {
+            Write-Error "No .exe binaries under $release — expected Crystal.exe and the crystal-server sidecar."
+            exit 1
+          }
+          $artifacts = @($exes) + @($msiInstallers) + @($nsisInstallers)
+          foreach ($artifact in $artifacts) {
+            & $signtoolPath verify /pa /v $artifact.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Authenticode verification failed: $($artifact.FullName)"
+              exit $LASTEXITCODE
+            }
+          }
+          Write-Host "Verified $($artifacts.Count) Authenticode-signed Windows artifact(s)."
 
       # Fail loudly if signing was configured but produced no updater signature —
       # a bundle that can't be verified would ship un-updatable. macOS signs the
