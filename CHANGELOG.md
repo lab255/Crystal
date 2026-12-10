@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.0 (2026-12-10)
+
+### Features
+
+- Windows Authenticode signing via Azure Trusted Signing (#3) ([`c9accc7`](https://github.com/lab255/Crystal/commit/c9accc7))
+
 ## v0.46.0 (2026-09-08)
 
 ### Features
